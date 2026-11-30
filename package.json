@@ -23,7 +23,7 @@
     "@types/node": "^26.6.11",
     "astro": "^7.4.13",
     "oxlint": "^1.94.0",
-    "vitest": "^5.1.1"
+    "vitest": "^5.1.2"
   },
   "packageManager": "pnpm@12.21.0"
 }
