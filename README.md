@@ -73,15 +73,19 @@ Routes are picked up from frontmatter. Supported fields:
 | `navLabel`      | `string`  | omitted  | Override the navigation label (falls back to `title`). |
 | `navEyebrow`    | `string`  | omitted  | Short text above the navigation label, e.g. "Step 1".  |
 
-**`.astro` pages** — declare a `frontmatter` export as a plain object literal:
+**`.astro` pages** — declare a `frontmatter` export as a plain object literal.
+Use `satisfies Frontmatter` to type-check it while keeping its literal types
+(e.g. for `frontmatter.title` in the page template); `as const` works as well:
 
 ```astro
 ---
+import type { Frontmatter } from "astro-route-generator";
+
 export const frontmatter = {
   title: "About",
   sitemap: true,
   navOrder: 2,
-};
+} satisfies Frontmatter;
 ---
 ```
 
@@ -95,14 +99,69 @@ navOrder: 2
 ---
 ```
 
+## Dynamic routes
+
+Dynamic pages (e.g. `src/pages/blog/[slug].astro`) are skipped unless they
+export `frontmatter` as a function. The integration then executes the page's
+`getStaticPaths()` and calls `frontmatter({ params, props })` once per entry, so
+the routes are derived from the same source as the pages themselves:
+
+```astro
+---
+import type { FrontmatterFn } from "astro-route-generator";
+import { getCollection } from "astro:content";
+
+export async function getStaticPaths() {
+  const posts = await getCollection("blog");
+  return posts.map((post) => ({ params: { slug: post.id }, props: { post } }));
+}
+
+export const frontmatter: FrontmatterFn<typeof getStaticPaths> = ({ props }) => ({
+  title: props.post.data.title,
+  navOrder: props.post.data.order,
+  sitemap: false,
+});
+
+// The page can reuse it, e.g. for its title
+const { title } = frontmatter(Astro);
+---
+```
+
+Each entry becomes a regular route, keyed by its concrete path:
+
+```ts
+import { blog_helloWorld } from "@/config/routes";
+
+blog_helloWorld.path; // "/blog/hello-world"
+blog_helloWorld.parent; // blog
+```
+
+`frontmatter()` must synchronously return the [page metadata](#page-metadata)
+of the entry, including a `title`. Generation fails if a dynamic page exports
+`frontmatter` as an object, and if a static page declares it as a function.
+`paginate()` is not supported.
+
+Executing `getStaticPaths()` requires Astro's Vite pipeline (for
+`astro:content`, aliases, etc.):
+
+- **`astro dev`** — routes are generated through the running dev server and
+  regenerated whenever a file changes (e.g. content files), but only written if
+  they changed.
+- **`astro build`** — Vite isn't available before the build, so the integration
+  starts the project's dev server in a child process (on a random free port) to
+  generate the routes, which adds a second or two to the build. Note that this
+  means `getStaticPaths()` runs in dev mode (`import.meta.env.DEV`) there, and
+  the `astro:server:setup` hooks of other integrations run as well. Projects
+  without dynamic pages that export `frontmatter` are not affected.
+
 ## How it works
 
 At build time (and during dev when files change), the integration:
 
 1. Scans `pagesDir` for `.astro`, `.mdx`, `.md`, and `.html` files
-2. Extracts metadata from each file's frontmatter
+2. Extracts metadata from each file's frontmatter, and expands dynamic pages that export a `frontmatter` function into one route per `getStaticPaths()` entry
 3. Derives a camelCase route key from the file path (e.g. `/ueber/daran-arbeiten-wir` → `ueber_daranArbeitenWir`)
-4. Validates that every nested route has a corresponding parent route in the registry
+4. Validates that route keys are unique and that every nested route has a corresponding parent route in the registry
 5. Writes a fully typed, `as const` TypeScript module to `output`
 6. If `downloadsDir` is set, recursively scans it and writes a `DownloadRoute` module to `downloadsOutput`
 
