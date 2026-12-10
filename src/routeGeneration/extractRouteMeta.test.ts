@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { extractMeta } from "./extractRouteMeta";
+import { extractMeta, hasAstroExport } from "./extractRouteMeta";
 
 describe("extractMeta", () => {
   it("reads literal route metadata from Astro frontmatter", () => {
@@ -129,4 +129,95 @@ navEyebrow: Step 1
       expect(extractMeta(file, `---\nnavOrder: 1\n---\n`)).toBeNull();
     },
   );
+});
+
+describe("extractMeta with type-only wrappers and functions", () => {
+  const astroPage = (frontmatter: string) => `---\n${frontmatter}\n---\n`;
+
+  it.each([
+    ["satisfies", '{ title: "Example", navOrder: 2 } satisfies Frontmatter'],
+    ["as const", '{ title: "Example", navOrder: 2 } as const'],
+    [
+      "satisfies and as const",
+      '({ title: "Example", navOrder: 2 }) as const satisfies Frontmatter',
+    ],
+  ])("reads Astro frontmatter wrapped in %s", (_, expression) => {
+    expect(
+      extractMeta(
+        "src/pages/example.astro",
+        astroPage(`export const frontmatter = ${expression};`),
+      ),
+    ).toEqual({
+      title: "Example",
+      navOrder: 2,
+      sitemap: true,
+      isStagingOnly: false,
+    });
+  });
+
+  it.each([
+    ["an arrow function", 'export const frontmatter = () => ({ title: "A" });'],
+    [
+      "a typed arrow function",
+      'export const frontmatter: FrontmatterFn = () => ({ title: "A" });',
+    ],
+    [
+      "a function expression",
+      'export const frontmatter = function () { return { title: "A" }; };',
+    ],
+    [
+      "a function declaration",
+      'export function frontmatter() { return { title: "A" }; }',
+    ],
+  ])("throws for %s on a static page", (_, declaration) => {
+    expect(() =>
+      extractMeta("src/pages/example.astro", astroPage(declaration)),
+    ).toThrow(/only supported on dynamic pages/);
+  });
+
+  it("still requires an object literal", () => {
+    expect(() =>
+      extractMeta(
+        "src/pages/example.astro",
+        astroPage("export const frontmatter = sharedFrontmatter;"),
+      ),
+    ).toThrow(/must be declared as a plain object literal/);
+  });
+});
+
+describe("hasAstroExport", () => {
+  const page = (frontmatter: string) => `---\n${frontmatter}\n---\n<p />`;
+
+  it.each([
+    ["an exported const", "export const frontmatter = () => ({});"],
+    ["an exported function", "export function frontmatter() { return {}; }"],
+    ["an exported object", 'export const frontmatter = { title: "A" };'],
+    [
+      "a named export",
+      "const meta = () => ({});\nexport { meta as frontmatter };",
+    ],
+    [
+      "a re-export from another module",
+      'export { frontmatter } from "./meta";',
+    ],
+  ])("detects %s", (_, source) => {
+    expect(
+      hasAstroExport("src/pages/[id].astro", page(source), "frontmatter"),
+    ).toBe(true);
+  });
+
+  it.each([
+    ["a non-exported const", "const frontmatter = () => ({});"],
+    ["a differently named export", "export const meta = () => ({});"],
+  ])("ignores %s", (_, source) => {
+    expect(
+      hasAstroExport("src/pages/[id].astro", page(source), "frontmatter"),
+    ).toBe(false);
+  });
+
+  it("returns false for pages without frontmatter", () => {
+    expect(hasAstroExport("src/pages/[id].astro", "<p />", "frontmatter")).toBe(
+      false,
+    );
+  });
 });

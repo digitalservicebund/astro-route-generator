@@ -3,7 +3,13 @@ import path from "node:path";
 import { pathToFileURL } from "node:url";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import {
+  generateInNestedDevServer,
+  getNestedDevServerHandle,
+} from "./routeGeneration/devServer";
+import type { ModuleLoader } from "./routeGeneration/dynamicRoutes";
+import {
   escapeStringLiteral,
+  generate,
   generateRoutes,
   getParentRouteKey,
   serializeDownloadsModule,
@@ -14,6 +20,11 @@ import {
 } from "./routeGenerator";
 
 vi.mock("node:fs");
+vi.mock("./routeGeneration/devServer", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("./routeGeneration/devServer")>()),
+  generateInNestedDevServer: vi.fn(() => Promise.resolve()),
+  getNestedDevServerHandle: vi.fn(() => undefined),
+}));
 
 // =============================================================================
 // Test Harness
@@ -136,22 +147,28 @@ function createIntegrationWithDownloads() {
   });
 }
 
-function runBuild(base = "/", publicDir = PUBLIC_ROOT) {
-  const integration = createIntegration();
-  const hookArg = {
-    config: { base, publicDir: pathToFileURL(publicDir) },
+function createHookArg(base: string, publicDir: string) {
+  return {
+    config: {
+      base,
+      publicDir: pathToFileURL(publicDir),
+      root: pathToFileURL(process.cwd()),
+    },
   } as never;
-  integration.hooks["astro:config:done"]?.(hookArg);
-  integration.hooks["astro:build:start"]?.(hookArg);
 }
 
-function runDownloadsBuild(base = "/", publicDir = PUBLIC_ROOT) {
+async function runBuild(base = "/", publicDir = PUBLIC_ROOT) {
+  const integration = createIntegration();
+  const hookArg = createHookArg(base, publicDir);
+  await integration.hooks["astro:config:done"]?.(hookArg);
+  await integration.hooks["astro:build:start"]?.(hookArg);
+}
+
+async function runDownloadsBuild(base = "/", publicDir = PUBLIC_ROOT) {
   const integration = createIntegrationWithDownloads();
-  const hookArg = {
-    config: { base, publicDir: pathToFileURL(publicDir) },
-  } as never;
-  integration.hooks["astro:config:done"]?.(hookArg);
-  integration.hooks["astro:build:start"]?.(hookArg);
+  const hookArg = createHookArg(base, publicDir);
+  await integration.hooks["astro:config:done"]?.(hookArg);
+  await integration.hooks["astro:build:start"]?.(hookArg);
 }
 
 function getWrittenOutput() {
@@ -181,14 +198,14 @@ describe("generateRoutes() Integration Hook", () => {
   // ---------------------------------------------------------------------------
 
   describe("Astro lifecycle integration", () => {
-    it("triggers file generation during astro:build:start", () => {
+    it("triggers file generation during astro:build:start", async () => {
       mockPages([
         {
           path: "index.astro",
           frontmatter: 'const frontmatter = { title: "Home" };',
         },
       ]);
-      runBuild();
+      await runBuild();
 
       expect(fs.writeFileSync).toHaveBeenCalledWith(
         path.resolve(OUTPUT_FILE),
@@ -206,7 +223,7 @@ describe("generateRoutes() Integration Hook", () => {
   // ---------------------------------------------------------------------------
 
   describe("route graph construction", () => {
-    it("serializes parent references as variable names for nested routes", () => {
+    it("serializes parent references as variable names for nested routes", async () => {
       mockPages([
         {
           path: "ueber/index.astro",
@@ -217,7 +234,7 @@ describe("generateRoutes() Integration Hook", () => {
           frontmatter: 'const frontmatter = { title: "Daran arbeiten wir" };',
         },
       ]);
-      runBuild();
+      await runBuild();
 
       expect(fs.writeFileSync).toHaveBeenCalledWith(
         path.resolve(OUTPUT_FILE),
@@ -225,7 +242,7 @@ describe("generateRoutes() Integration Hook", () => {
       );
     });
 
-    it("throws when a nested route has no generated parent route", () => {
+    it("throws when a nested route has no generated parent route", async () => {
       mockPages([
         {
           path: "ueber/index.astro",
@@ -236,7 +253,7 @@ describe("generateRoutes() Integration Hook", () => {
         },
       ]);
 
-      expect(() => runBuild()).toThrow();
+      await expect(runBuild()).rejects.toThrow();
     });
   });
 
@@ -245,7 +262,7 @@ describe("generateRoutes() Integration Hook", () => {
   // ---------------------------------------------------------------------------
 
   describe("file discovery and metadata filtering", () => {
-    it("ignores unsupported file extensions", () => {
+    it("ignores unsupported file extensions", async () => {
       mockPages([
         {
           path: "index.astro",
@@ -258,15 +275,20 @@ describe("generateRoutes() Integration Hook", () => {
         { path: "draft.ts" },
         { path: "image.png" },
       ]);
-      runBuild();
+      await runBuild();
 
-      expect(fs.readFileSync).toHaveBeenCalledTimes(2);
+      const readFiles = vi
+        .mocked(fs.readFileSync)
+        .mock.calls.map(([file]) => String(file));
+      expect(readFiles).toContain(path.join(PAGES_ROOT, "notes.mdx"));
+      expect(readFiles).not.toContain(path.join(PAGES_ROOT, "draft.ts"));
+      expect(readFiles).not.toContain(path.join(PAGES_ROOT, "image.png"));
       expect(getWrittenOutput()).toContain('title: "Notes"');
       expect(getWrittenOutput()).not.toContain("draft");
       expect(getWrittenOutput()).not.toContain("image");
     });
 
-    it("ignores dynamic route segments (files and folders starting with '[')", () => {
+    it("ignores dynamic route segments (files and folders starting with '[') without an exported frontmatter", async () => {
       mockPages([
         {
           path: "index.astro",
@@ -281,14 +303,14 @@ describe("generateRoutes() Integration Hook", () => {
           frontmatter: 'const frontmatter = { title: "Dynamic nested" };',
         },
       ]);
-      runBuild();
+      await runBuild();
 
       expect(getWrittenOutput()).toContain('title: "Home"');
       expect(getWrittenOutput()).not.toContain("slug");
       expect(getWrittenOutput()).not.toContain("Dynamic");
     });
 
-    it("omits pages whose metadata cannot be extracted", () => {
+    it("omits pages whose metadata cannot be extracted", async () => {
       mockPages([
         {
           path: "index.astro",
@@ -299,7 +321,7 @@ describe("generateRoutes() Integration Hook", () => {
           frontmatter: "const frontmatter = {};",
         },
       ]);
-      runBuild();
+      await runBuild();
 
       expect(getWrittenOutput()).toContain('title: "Home"');
       expect(getWrittenOutput()).not.toContain("draft");
@@ -311,14 +333,14 @@ describe("generateRoutes() Integration Hook", () => {
   // ---------------------------------------------------------------------------
 
   describe("serialized routes module output", () => {
-    it("emits a Route type, top-level exports with as const, and an allRoutes array", () => {
+    it("emits a Route type, top-level exports with as const, and an allRoutes array", async () => {
       mockPages([
         {
           path: "index.astro",
           frontmatter: 'const frontmatter = { title: "Home" };',
         },
       ]);
-      runBuild();
+      await runBuild();
 
       const output = getWrittenOutput();
       expect(output).toContain("export type Route = {");
@@ -329,14 +351,14 @@ describe("generateRoutes() Integration Hook", () => {
       expect(output).toContain("] as const;");
     });
 
-    it("serializes parent as null and omits unset optional metadata", () => {
+    it("serializes parent as null and omits unset optional metadata", async () => {
       mockPages([
         {
           path: "index.astro",
           frontmatter: 'const frontmatter = { title: "Home" };',
         },
       ]);
-      runBuild();
+      await runBuild();
 
       expect(fs.writeFileSync).toHaveBeenCalledWith(
         path.resolve(OUTPUT_FILE),
@@ -350,14 +372,14 @@ describe("generateRoutes() Integration Hook", () => {
       expect(getWrittenOutput()).not.toMatch(/nav(Order|Label|Eyebrow):/);
     });
 
-    it("bakes the configured Astro base path into serialized route paths", () => {
+    it("bakes the configured Astro base path into serialized route paths", async () => {
       mockPages([
         {
           path: "index.astro",
           frontmatter: 'const frontmatter = { title: "Home" };',
         },
       ]);
-      runBuild("/zfl-website/previews/test-branch");
+      await runBuild("/zfl-website/previews/test-branch");
 
       expect(fs.writeFileSync).toHaveBeenCalledWith(
         path.resolve(OUTPUT_FILE),
@@ -365,7 +387,7 @@ describe("generateRoutes() Integration Hook", () => {
       );
     });
 
-    it("escapes quotes and backslashes in serialized strings", () => {
+    it("escapes quotes and backslashes in serialized strings", async () => {
       mockPages([
         {
           path: "index.astro",
@@ -376,7 +398,7 @@ describe("generateRoutes() Integration Hook", () => {
 };`,
         },
       ]);
-      runBuild();
+      await runBuild();
 
       expect(getWrittenOutput()).toContain(
         'title: "A \\"quoted\\" title \\\\ path"',
@@ -389,17 +411,290 @@ describe("generateRoutes() Integration Hook", () => {
       );
     });
 
-    it("prefixes generated export names that are not valid JS identifiers", () => {
+    it("prefixes generated export names that are not valid JS identifiers", async () => {
       mockPages([
         {
           path: "2026-news.astro",
           frontmatter: 'const frontmatter = { title: "2026 News" };',
         },
       ]);
-      runBuild();
+      await runBuild();
 
       expect(getWrittenOutput()).toContain("export const _2026News = {");
       expect(getWrittenOutput()).toContain('key: "2026News"');
+    });
+  });
+});
+
+// =============================================================================
+// Integration Tests: Dynamic Routes
+// =============================================================================
+// Dynamic pages that export `frontmatter` are expanded into one route per
+// getStaticPaths() entry. Module execution is faked via the module loader.
+
+describe("generateRoutes() Dynamic Routes", () => {
+  const BLOG_PAGES: MockFile[] = [
+    {
+      path: "blog/index.astro",
+      frontmatter: 'export const frontmatter = { title: "Blog" };',
+    },
+    {
+      path: "blog/[slug].astro",
+      frontmatter: `export const getStaticPaths = async () => [];
+export const frontmatter = ({ props }) => ({ title: props.title, sitemap: false });`,
+    },
+  ];
+
+  function createLoader(
+    entries: { params: Record<string, unknown>; props?: object }[],
+  ): ModuleLoader {
+    return vi.fn(() =>
+      Promise.resolve({
+        getStaticPaths: () => entries,
+        frontmatter: ({
+          props,
+        }: {
+          props: { title?: string; order?: number };
+        }) => ({
+          title: props.title,
+          navOrder: props.order,
+          sitemap: false,
+        }),
+      }),
+    );
+  }
+
+  function createDevServer(load: ModuleLoader) {
+    const listeners: ((event: string, file: string) => void)[] = [];
+    const server = {
+      environments: { ssr: { runner: { import: load } } },
+      httpServer: { listening: true },
+      watcher: {
+        on: (_: string, listener: (event: string, file: string) => void) =>
+          listeners.push(listener),
+      },
+    };
+    const logger = { info: vi.fn(), error: vi.fn() };
+    const emit = (event: string, file: string) =>
+      listeners.forEach((listener) => listener(event, file));
+    return { hookArg: { server, logger } as never, emit, logger };
+  }
+
+  async function runDevServer(load: ModuleLoader) {
+    const integration = createIntegration();
+    await integration.hooks["astro:config:done"]?.(
+      createHookArg("/", PUBLIC_ROOT),
+    );
+    const devServer = createDevServer(load);
+    await integration.hooks["astro:server:setup"]?.(devServer.hookArg);
+    return devServer;
+  }
+
+  beforeEach(() => {
+    vi.clearAllMocks();
+  });
+
+  describe("route expansion", () => {
+    it("emits one route per getStaticPaths() entry with key, parent and merged metadata", async () => {
+      mockPages(BLOG_PAGES);
+      await generate(
+        PAGES_DIR,
+        OUTPUT_FILE,
+        "/",
+        createLoader([
+          {
+            params: { slug: "hello-world" },
+            props: { title: "Hello", order: 2 },
+          },
+          { params: { slug: "second" }, props: { title: "Second", order: 1 } },
+        ]),
+      );
+
+      const output = getWrittenOutput();
+      expect(output).toContain(`export const blog_helloWorld = {
+  key: "blog_helloWorld",
+  path: "/blog/hello-world",
+  title: "Hello",
+  parent: blog,
+  sitemap: false,
+  isStagingOnly: false,
+  navOrder: 2,
+} as const;`);
+      expect(output).toContain("export const blog_second = {");
+      expect(output).toMatch(
+        /allRoutes = \[\n\s+blog,\n\s+blog_helloWorld,\n\s+blog_second,/,
+      );
+    });
+
+    it("passes the page file to the module loader", async () => {
+      mockPages(BLOG_PAGES);
+      const load = createLoader([]);
+      await generate(PAGES_DIR, OUTPUT_FILE, "/", load);
+
+      expect(load).toHaveBeenCalledWith(
+        path.join(PAGES_ROOT, "blog/[slug].astro"),
+      );
+    });
+
+    it("throws when a dynamic route collides with the key of another route", async () => {
+      mockPages([
+        ...BLOG_PAGES,
+        {
+          path: "blog/hello-world.astro",
+          frontmatter: 'export const frontmatter = { title: "Static" };',
+        },
+      ]);
+
+      await expect(
+        generate(
+          PAGES_DIR,
+          OUTPUT_FILE,
+          "/",
+          createLoader([
+            { params: { slug: "hello_world" }, props: { title: "Hello" } },
+          ]),
+        ),
+      ).rejects.toThrow(/both normalize to the key "blog_helloWorld"/);
+    });
+
+    it("throws when a dynamic route has no parent route", async () => {
+      mockPages(BLOG_PAGES.slice(1));
+
+      await expect(
+        generate(
+          PAGES_DIR,
+          OUTPUT_FILE,
+          "/",
+          createLoader([{ params: { slug: "a" }, props: { title: "A" } }]),
+        ),
+      ).rejects.toThrow(/references parent "blog"/);
+    });
+
+    it("throws when a dynamic page exports an object frontmatter", async () => {
+      mockPages(BLOG_PAGES);
+      const load = vi.fn(() =>
+        Promise.resolve({
+          getStaticPaths: () => [{ params: { slug: "a" } }],
+          frontmatter: { title: "Post" },
+        }),
+      );
+
+      await expect(generate(PAGES_DIR, OUTPUT_FILE, "/", load)).rejects.toThrow(
+        /`frontmatter` of a dynamic page must be a function/,
+      );
+    });
+
+    it("throws when dynamic pages need to be resolved without a module loader", async () => {
+      mockPages(BLOG_PAGES);
+
+      await expect(generate(PAGES_DIR, OUTPUT_FILE, "/")).rejects.toThrow(
+        /can only be resolved through a Vite dev server/,
+      );
+    });
+  });
+
+  describe("astro:build:start", () => {
+    it("generates the routes in a nested dev server when a dynamic page exports frontmatter", async () => {
+      mockPages(BLOG_PAGES);
+      await runBuild();
+
+      expect(generateInNestedDevServer).toHaveBeenCalledWith(process.cwd());
+      expect(fs.writeFileSync).not.toHaveBeenCalled();
+    });
+
+    it("generates the routes in-process when no dynamic page exports frontmatter", async () => {
+      mockPages([
+        BLOG_PAGES[0],
+        {
+          path: "blog/[slug].astro",
+          frontmatter: 'const frontmatter = { title: "Post" };',
+        },
+      ]);
+      await runBuild();
+
+      expect(generateInNestedDevServer).not.toHaveBeenCalled();
+      expect(getWrittenOutput()).toContain('title: "Blog"');
+      expect(getWrittenOutput()).not.toContain("Post");
+    });
+  });
+
+  describe("astro:server:setup", () => {
+    it("generates dynamic routes through the dev server once it is ready", async () => {
+      mockPages(BLOG_PAGES);
+      await runDevServer(
+        createLoader([{ params: { slug: "a" }, props: { title: "A" } }]),
+      );
+
+      await vi.waitFor(() =>
+        expect(getWrittenOutput()).toContain("export const blog_a = {"),
+      );
+    });
+
+    it("regenerates dynamic routes when any (non-page) file changes", async () => {
+      mockPages(BLOG_PAGES);
+      const entries = [{ params: { slug: "a" }, props: { title: "A" } }];
+      const { emit } = await runDevServer(createLoader(entries));
+      await vi.waitFor(() => expect(fs.writeFileSync).toHaveBeenCalledOnce());
+
+      entries.push({ params: { slug: "b" }, props: { title: "B" } });
+      emit("change", path.resolve("src/content/blog/b.md"));
+
+      await vi.waitFor(() =>
+        expect(getWrittenOutput()).toContain("export const blog_b = {"),
+      );
+      expect(fs.writeFileSync).toHaveBeenCalledTimes(2);
+    });
+
+    it("logs generation errors instead of crashing the dev server", async () => {
+      mockPages(BLOG_PAGES.slice(1));
+      const { logger } = await runDevServer(
+        createLoader([{ params: { slug: "a" }, props: { title: "A" } }]),
+      );
+
+      await vi.waitFor(() =>
+        expect(logger.error).toHaveBeenCalledWith(
+          expect.stringContaining('references parent "blog"'),
+        ),
+      );
+    });
+
+    it("only generates the routes and reports back inside the nested dev server", async () => {
+      mockPages(BLOG_PAGES);
+      const handle: {
+        started?: boolean;
+        resolve: () => void;
+        reject: () => void;
+      } = {
+        resolve: vi.fn(),
+        reject: vi.fn(),
+      };
+      vi.mocked(getNestedDevServerHandle).mockReturnValueOnce(handle);
+      const { emit } = await runDevServer(
+        createLoader([{ params: { slug: "a" }, props: { title: "A" } }]),
+      );
+
+      await vi.waitFor(() => expect(handle.resolve).toHaveBeenCalled());
+      expect(handle).toHaveProperty("started", true);
+      expect(handle.reject).not.toHaveBeenCalled();
+      expect(getWrittenOutput()).toContain("export const blog_a = {");
+
+      emit("change", path.resolve("src/content/blog/b.md"));
+      await new Promise((resolve) => setTimeout(resolve, 400));
+      expect(fs.writeFileSync).toHaveBeenCalledOnce();
+    });
+
+    it("reports generation errors to the build inside the nested dev server", async () => {
+      mockPages(BLOG_PAGES.slice(1));
+      const handle = { resolve: vi.fn(), reject: vi.fn() };
+      vi.mocked(getNestedDevServerHandle).mockReturnValueOnce(handle);
+      await runDevServer(
+        createLoader([{ params: { slug: "a" }, props: { title: "A" } }]),
+      );
+
+      await vi.waitFor(() =>
+        expect(handle.reject).toHaveBeenCalledWith(expect.any(Error)),
+      );
+      expect(handle.resolve).not.toHaveBeenCalled();
     });
   });
 });
@@ -413,21 +708,21 @@ describe("generateRoutes() Download Registry Hook", () => {
     vi.clearAllMocks();
   });
 
-  it("does not generate a downloads registry when downloadsDir is not specified", () => {
+  it("does not generate a downloads registry when downloadsDir is not specified", async () => {
     mockPages([
       {
         path: "index.astro",
         frontmatter: 'const frontmatter = { title: "Home" };',
       },
     ]);
-    runBuild();
+    await runBuild();
 
     expect(getWrittenOutputFor(DOWNLOADS_OUTPUT)).toBeUndefined();
   });
 
-  it("generates a DownloadRoute for every file found in the downloads directory", () => {
+  it("generates a DownloadRoute for every file found in the downloads directory", async () => {
     mockPagesAndDownloads([], [{ path: "Prinzipien-Poster.pdf", content: "" }]);
-    runDownloadsBuild();
+    await runDownloadsBuild();
 
     const output = getWrittenOutputFor(DOWNLOADS_OUTPUT);
     expect(output).toContain(
@@ -436,9 +731,9 @@ describe("generateRoutes() Download Registry Hook", () => {
     expect(output).toContain('path: "/downloads/Prinzipien-Poster.pdf"');
   });
 
-  it("recursively scans nested folders within the downloads directory", () => {
+  it("recursively scans nested folders within the downloads directory", async () => {
     mockPagesAndDownloads([], [{ path: "sub/nested-file.pdf", content: "" }]);
-    runDownloadsBuild();
+    await runDownloadsBuild();
 
     const output = getWrittenOutputFor(DOWNLOADS_OUTPUT);
     expect(output).toContain(
@@ -447,7 +742,7 @@ describe("generateRoutes() Download Registry Hook", () => {
     expect(output).toContain('path: "/downloads/sub/nested-file.pdf"');
   });
 
-  it("does not collide when files share a base name but differ by extension", () => {
+  it("does not collide when files share a base name but differ by extension", async () => {
     mockPagesAndDownloads(
       [],
       [
@@ -455,23 +750,23 @@ describe("generateRoutes() Download Registry Hook", () => {
         { path: "test.csv", content: "" },
       ],
     );
-    runDownloadsBuild();
+    await runDownloadsBuild();
 
     const output = getWrittenOutputFor(DOWNLOADS_OUTPUT);
     expect(output).toContain("export const test_json: DownloadRoute = {");
     expect(output).toContain("export const test_csv: DownloadRoute = {");
   });
 
-  it("bakes the configured Astro base path into serialized download paths", () => {
+  it("bakes the configured Astro base path into serialized download paths", async () => {
     mockPagesAndDownloads([], [{ path: "Prinzipien-Poster.pdf", content: "" }]);
-    runDownloadsBuild("/zfl-website/previews/test-branch");
+    await runDownloadsBuild("/zfl-website/previews/test-branch");
 
     expect(getWrittenOutputFor(DOWNLOADS_OUTPUT)).toContain(
       'path: "/zfl-website/previews/test-branch/downloads/Prinzipien-Poster.pdf"',
     );
   });
 
-  it("throws when two files normalize to the same download key", () => {
+  it("throws when two files normalize to the same download key", async () => {
     mockPagesAndDownloads(
       [],
       [
@@ -480,12 +775,12 @@ describe("generateRoutes() Download Registry Hook", () => {
       ],
     );
 
-    expect(() => runDownloadsBuild()).toThrow();
+    await expect(runDownloadsBuild()).rejects.toThrow();
   });
 
-  it("triggers download registry regeneration during astro:build:start", () => {
+  it("triggers download registry regeneration during astro:build:start", async () => {
     mockPagesAndDownloads([], [{ path: "Prinzipien-Poster.pdf", content: "" }]);
-    runDownloadsBuild();
+    await runDownloadsBuild();
 
     expect(fs.writeFileSync).toHaveBeenCalledWith(
       path.resolve(DOWNLOADS_OUTPUT),
