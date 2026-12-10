@@ -1,3 +1,13 @@
+## [0.5.0](https://github.com/digitalservicebund/astro-route-generator/compare/0.4.3..0.5.0) - 2026-12-10
+
+### 🚀 Features
+
+-  [**breaking**]generate routes for dynamic pages with a frontmatter function (#199) - ([5b46909](https://github.com/digitalservicebund/astro-route-generator/commit/5b469099108f4583e8ef0da540e72bbc82baa755))
+
+### 💼 Other
+
+- **deps:** bump js-yaml from 5.5.0 to 5.5.1 (#198) - ([165dc01](https://github.com/digitalservicebund/astro-route-generator/commit/165dc010e350b84ef1c59bcb0182b43dac088fcb))
+
 ## [0.4.3](https://github.com/digitalservicebund/astro-route-generator/compare/0.4.2..0.4.3) - 2026-11-20
 
 ### 💼 Other
